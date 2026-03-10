@@ -1,0 +1,141 @@
+#version 450 core
+layout(local_size_x=8, local_size_y=8, local_size_z=4) in;
+
+// ── SSBOs ────────────────────────────────────────────────────────────────────
+layout(std430, binding=0) buffer FIn   { float f_in[]; };
+layout(std430, binding=1) buffer FOut  { float f_out[]; };
+layout(std430, binding=3) buffer Flags { uint  flags[]; };
+
+// ── UBO ──────────────────────────────────────────────────────────────────────
+layout(std140, binding=0) uniform LBMParams {
+    ivec4 grid_size;   // x=Nx, y=Ny, z=Nz, w=step
+    vec4  params;      // x=tau, y=omega, z=0, w=0
+    vec4  inflow;      // xyz=inflow_vel, w=rho_in
+    vec4  domain;      // xyz=domain world size, w=0
+};
+
+// ── D3Q19 constants ───────────────────────────────────────────────────────────
+const ivec3 E[19] = ivec3[19](
+    ivec3( 0, 0, 0),
+    ivec3( 1, 0, 0), ivec3(-1, 0, 0),
+    ivec3( 0, 1, 0), ivec3( 0,-1, 0),
+    ivec3( 0, 0, 1), ivec3( 0, 0,-1),
+    ivec3( 1, 1, 0), ivec3(-1, 1, 0), ivec3( 1,-1, 0), ivec3(-1,-1, 0),
+    ivec3( 1, 0, 1), ivec3(-1, 0, 1), ivec3( 1, 0,-1), ivec3(-1, 0,-1),
+    ivec3( 0, 1, 1), ivec3( 0,-1, 1), ivec3( 0, 1,-1), ivec3( 0,-1,-1)
+);
+const int OPP[19] = int[19](
+    0,
+    2, 1, 4, 3, 6, 5,
+    10, 9, 8, 7,
+    14, 13, 12, 11,
+    18, 17, 16, 15
+);
+
+const uint FLAG_FLUID   = 0u;
+const uint FLAG_SOLID   = 1u;
+const uint FLAG_INFLOW  = 2u;
+const uint FLAG_OUTFLOW = 3u;
+const uint FLAG_WALL    = 4u;
+
+// ── Index helpers ─────────────────────────────────────────────────────────────
+int flat(ivec3 p) {
+    return p.x + p.y * grid_size.x + p.z * grid_size.x * grid_size.y;
+}
+int fi(ivec3 p, int i) { return flat(p) * 19 + i; }
+
+bool inBounds(ivec3 p) {
+    return all(greaterThanEqual(p, ivec3(0))) &&
+           all(lessThan(p, grid_size.xyz));
+}
+
+// ── Zou-He velocity inlet at x=0, flow in +X direction ───────────────────────
+void zouHeInlet(ivec3 pos) {
+    float ux = inflow.x;
+    // Read known populations (those NOT in the +x direction: i != 1,7,9,11,13)
+    float f0  = f_in[fi(pos, 0)];
+    float f2  = f_in[fi(pos, 2)];
+    float f3  = f_in[fi(pos, 3)];
+    float f4  = f_in[fi(pos, 4)];
+    float f5  = f_in[fi(pos, 5)];
+    float f6  = f_in[fi(pos, 6)];
+    float f8  = f_in[fi(pos, 8)];
+    float f10 = f_in[fi(pos,10)];
+    float f12 = f_in[fi(pos,12)];
+    float f14 = f_in[fi(pos,14)];
+    float f15 = f_in[fi(pos,15)];
+    float f16 = f_in[fi(pos,16)];
+    float f17 = f_in[fi(pos,17)];
+    float f18 = f_in[fi(pos,18)];
+
+    // Compute density via Zou-He relation for x-face
+    float rho = (1.0/(1.0 - ux)) *
+                (f0 + f3 + f4 + f5 + f6 + f15 + f16 + f17 + f18
+                 + 2.0*(f2 + f8 + f10 + f12 + f14));
+
+    // Reconstruct unknown f values
+    float f1  = f2  + (2.0/3.0)*rho*ux;
+    float f7  = f10 - 0.5*(f3 - f4) + (1.0/6.0)*rho*ux;
+    float f9  = f8  + 0.5*(f3 - f4) + (1.0/6.0)*rho*ux;
+    float f11 = f14 - 0.5*(f5 - f6) + (1.0/6.0)*rho*ux;
+    float f13 = f12 + 0.5*(f5 - f6) + (1.0/6.0)*rho*ux;
+
+    // Write all 19 to f_out
+    f_out[fi(pos, 0)] = f0;
+    f_out[fi(pos, 1)] = f1;  f_out[fi(pos, 2)] = f2;
+    f_out[fi(pos, 3)] = f3;  f_out[fi(pos, 4)] = f4;
+    f_out[fi(pos, 5)] = f5;  f_out[fi(pos, 6)] = f6;
+    f_out[fi(pos, 7)] = f7;  f_out[fi(pos, 8)] = f8;
+    f_out[fi(pos, 9)] = f9;  f_out[fi(pos,10)] = f10;
+    f_out[fi(pos,11)] = f11; f_out[fi(pos,12)] = f12;
+    f_out[fi(pos,13)] = f13; f_out[fi(pos,14)] = f14;
+    f_out[fi(pos,15)] = f15; f_out[fi(pos,16)] = f16;
+    f_out[fi(pos,17)] = f17; f_out[fi(pos,18)] = f18;
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+void main() {
+    ivec3 pos = ivec3(gl_GlobalInvocationID);
+    if (!inBounds(pos)) return;
+
+    uint flag = flags[flat(pos)];
+
+    // Solids: nothing to do — neighbors will bounce off them
+    if (flag == FLAG_SOLID) return;
+
+    // Inflow: Zou-He velocity boundary
+    if (flag == FLAG_INFLOW) {
+        zouHeInlet(pos);
+        return;
+    }
+
+    // Outflow: zero-gradient (copy from x=Nx-2)
+    if (flag == FLAG_OUTFLOW) {
+        ivec3 src = ivec3(pos.x - 1, pos.y, pos.z);
+        for (int i = 0; i < 19; i++)
+            f_out[fi(pos, i)] = f_in[fi(src, i)];
+        return;
+    }
+
+    // Wall (y/z boundaries): full bounce-back
+    if (flag == FLAG_WALL) {
+        for (int i = 0; i < 19; i++)
+            f_out[fi(pos, i)] = f_in[fi(pos, OPP[i])];
+        return;
+    }
+
+    // Fluid: pull-scheme streaming with bounce-back from solid neighbours
+    for (int i = 0; i < 19; i++) {
+        ivec3 src = pos - E[i];
+
+        bool oob     = !inBounds(src);
+        bool srcSolid= (!oob) && (flags[flat(src)] == FLAG_SOLID || flags[flat(src)] == FLAG_WALL);
+
+        if (oob || srcSolid) {
+            // Bounce-back: reflect opposite direction from current cell
+            f_out[fi(pos, i)] = f_in[fi(pos, OPP[i])];
+        } else {
+            f_out[fi(pos, i)] = f_in[fi(src, i)];
+        }
+    }
+}

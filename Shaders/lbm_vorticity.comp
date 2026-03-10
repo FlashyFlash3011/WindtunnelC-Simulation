@@ -1,0 +1,49 @@
+#version 450 core
+layout(local_size_x=8, local_size_y=8, local_size_z=4) in;
+
+layout(std430, binding=2) buffer Macro { vec4  macro_vel_rho[]; };
+layout(std430, binding=3) buffer Flags { uint  flags[]; };
+layout(std430, binding=5) buffer Vort  { float vorticity[]; };
+
+layout(std140, binding=0) uniform LBMParams {
+    ivec4 grid_size;
+    vec4  params;
+    vec4  inflow;
+    vec4  domain;
+};
+
+const uint FLAG_SOLID = 1u;
+
+int flat(ivec3 p) {
+    p = clamp(p, ivec3(0), grid_size.xyz - 1);
+    return p.x + p.y * grid_size.x + p.z * grid_size.x * grid_size.y;
+}
+
+vec3 vel(ivec3 p) { return macro_vel_rho[flat(p)].xyz; }
+
+void main() {
+    ivec3 pos = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(pos, grid_size.xyz))) return;
+
+    int idx = flat(pos);
+    if (flags[idx] == FLAG_SOLID) { vorticity[idx] = 0.0; return; }
+
+    // Skip boundary cells
+    if (any(equal(pos, ivec3(0))) || any(equal(pos, grid_size.xyz - 1))) {
+        vorticity[idx] = 0.0;
+        return;
+    }
+
+    // Central differences
+    vec3 vxp = vel(pos + ivec3(1,0,0));  vec3 vxm = vel(pos - ivec3(1,0,0));
+    vec3 vyp = vel(pos + ivec3(0,1,0));  vec3 vym = vel(pos - ivec3(0,1,0));
+    vec3 vzp = vel(pos + ivec3(0,0,1));  vec3 vzm = vel(pos - ivec3(0,0,1));
+
+    vec3 curl = 0.5 * vec3(
+        (vyp.z - vym.z) - (vzp.y - vzm.y),
+        (vzp.x - vzm.x) - (vxp.z - vxm.z),
+        (vxp.y - vxm.y) - (vyp.x - vym.x)
+    );
+
+    vorticity[idx] = length(curl);
+}

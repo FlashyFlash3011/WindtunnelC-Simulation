@@ -1,0 +1,9 @@
+{
+  "name": "windtunnel",
+  "version-string": "1.0.0",
+  "dependencies": [
+    "glew",
+    "glm",
+    "tinyobjloader"
+  ]
+}

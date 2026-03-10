@@ -1,0 +1,88 @@
+#version 450 core
+layout(local_size_x=256, local_size_y=1, local_size_z=1) in;
+
+layout(std430, binding=2) buffer Macro     { vec4 macro_vel_rho[]; };
+layout(std430, binding=4) buffer Particles { vec4 particle_data[]; };
+
+layout(std140, binding=0) uniform LBMParams {
+    ivec4 grid_size;
+    vec4  params;
+    vec4  inflow;
+    vec4  domain;
+};
+
+uniform int   u_count;
+uniform float u_dt;
+
+const float MAX_AGE = 5.0;
+
+int flat3(ivec3 p) {
+    p = clamp(p, ivec3(0), grid_size.xyz - 1);
+    return p.x + p.y * grid_size.x + p.z * grid_size.x * grid_size.y;
+}
+
+// Trilinear interpolation of velocity field (pos in grid coords)
+vec3 sampleVel(vec3 gpos) {
+    gpos = clamp(gpos, vec3(0.5), vec3(grid_size.xyz) - vec3(0.5));
+    vec3  fp   = gpos - 0.5;
+    ivec3 i0   = clamp(ivec3(floor(fp)), ivec3(0), grid_size.xyz - ivec3(2));
+    vec3  frac = clamp(fract(fp), vec3(0.0), vec3(1.0));
+
+    vec3 v000 = macro_vel_rho[flat3(i0 + ivec3(0,0,0))].xyz;
+    vec3 v100 = macro_vel_rho[flat3(i0 + ivec3(1,0,0))].xyz;
+    vec3 v010 = macro_vel_rho[flat3(i0 + ivec3(0,1,0))].xyz;
+    vec3 v110 = macro_vel_rho[flat3(i0 + ivec3(1,1,0))].xyz;
+    vec3 v001 = macro_vel_rho[flat3(i0 + ivec3(0,0,1))].xyz;
+    vec3 v101 = macro_vel_rho[flat3(i0 + ivec3(1,0,1))].xyz;
+    vec3 v011 = macro_vel_rho[flat3(i0 + ivec3(0,1,1))].xyz;
+    vec3 v111 = macro_vel_rho[flat3(i0 + ivec3(1,1,1))].xyz;
+
+    vec3 v00 = mix(v000, v100, frac.x);
+    vec3 v01 = mix(v010, v110, frac.x);
+    vec3 v10 = mix(v001, v101, frac.x);
+    vec3 v11 = mix(v011, v111, frac.x);
+    return mix(mix(v00, v01, frac.y), mix(v10, v11, frac.y), frac.z);
+}
+
+void main() {
+    int id = int(gl_GlobalInvocationID.x);
+    if (id >= u_count) return;
+
+    vec4 pos_age = particle_data[2*id];
+    vec4 vel_pad = particle_data[2*id+1];
+
+    vec3  pos = pos_age.xyz;
+    float age = pos_age.w;
+
+    // RK2 (Heun) advection
+    vec3 v1 = sampleVel(pos);
+    vec3 p2 = pos + v1 * u_dt;
+    vec3 v2 = sampleVel(p2);
+    vec3 newPos = pos + 0.5 * (v1 + v2) * u_dt;
+    float newAge = age + u_dt;
+
+    // Reset if too old or out of domain
+    bool dead = (newAge > MAX_AGE)
+             || any(lessThan   (newPos, vec3(0.1)))
+             || any(greaterThan(newPos, vec3(grid_size.xyz) - vec3(0.1)));
+
+    if (dead) {
+        // Pseudo-random seeding on inlet face using particle index + step
+        uint seed = uint(id) * 1664525u + uint(grid_size.w) * 1013904223u + 22695477u;
+        seed ^= seed >> 16;
+        seed *= 0x45d9f3bu;
+        float yn = float(seed & 0xFFFFu) / 65535.0;
+        seed ^= seed >> 13;
+        seed *= 0x45d9f3bu;
+        float zn = float(seed & 0xFFFFu) / 65535.0;
+
+        newPos = vec3(0.5,
+                      1.0 + yn * float(grid_size.y - 2),
+                      1.0 + zn * float(grid_size.z - 2));
+        newAge = float(id % 500) * (MAX_AGE / 500.0); // stagger ages
+        v2 = sampleVel(newPos);
+    }
+
+    particle_data[2*id]   = vec4(newPos, newAge);
+    particle_data[2*id+1] = vec4(v2, 0.0);
+}

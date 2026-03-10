@@ -1,0 +1,91 @@
+#version 450 core
+layout(local_size_x=8, local_size_y=8, local_size_z=4) in;
+
+layout(std430, binding=1) buffer FOut  { float f_out[]; };
+layout(std430, binding=2) buffer Macro { vec4  macro_vel_rho[]; };
+layout(std430, binding=3) buffer Flags { uint  flags[]; };
+
+layout(std140, binding=0) uniform LBMParams {
+    ivec4 grid_size;
+    vec4  params;    // x=tau, y=omega(=1/tau)
+    vec4  inflow;    // xyz=inflow_vel, w=rho_in
+    vec4  domain;
+};
+
+const ivec3 E[19] = ivec3[19](
+    ivec3( 0, 0, 0),
+    ivec3( 1, 0, 0), ivec3(-1, 0, 0),
+    ivec3( 0, 1, 0), ivec3( 0,-1, 0),
+    ivec3( 0, 0, 1), ivec3( 0, 0,-1),
+    ivec3( 1, 1, 0), ivec3(-1, 1, 0), ivec3( 1,-1, 0), ivec3(-1,-1, 0),
+    ivec3( 1, 0, 1), ivec3(-1, 0, 1), ivec3( 1, 0,-1), ivec3(-1, 0,-1),
+    ivec3( 0, 1, 1), ivec3( 0,-1, 1), ivec3( 0, 1,-1), ivec3( 0,-1,-1)
+);
+const float W[19] = float[19](
+    1.0/3.0,
+    1.0/18.0, 1.0/18.0, 1.0/18.0, 1.0/18.0, 1.0/18.0, 1.0/18.0,
+    1.0/36.0, 1.0/36.0, 1.0/36.0, 1.0/36.0,
+    1.0/36.0, 1.0/36.0, 1.0/36.0, 1.0/36.0,
+    1.0/36.0, 1.0/36.0, 1.0/36.0, 1.0/36.0
+);
+
+const uint FLAG_FLUID   = 0u;
+const uint FLAG_SOLID   = 1u;
+const uint FLAG_INFLOW  = 2u;
+const uint FLAG_OUTFLOW = 3u;
+const uint FLAG_WALL    = 4u;
+
+int flat(ivec3 p) {
+    return p.x + p.y * grid_size.x + p.z * grid_size.x * grid_size.y;
+}
+int fi(ivec3 p, int i) { return flat(p) * 19 + i; }
+
+float feq(int i, float rho, vec3 u) {
+    float eu = dot(vec3(E[i]), u);
+    float u2 = dot(u, u);
+    return W[i] * rho * (1.0 + 3.0*eu + 4.5*eu*eu - 1.5*u2);
+}
+
+void main() {
+    ivec3 pos = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(pos, grid_size.xyz))) return;
+
+    uint flag = flags[flat(pos)];
+
+    // Inflow: macro was set by Zou-He streaming; just record macro
+    if (flag == FLAG_INFLOW) {
+        macro_vel_rho[flat(pos)] = vec4(inflow.xyz, inflow.w);
+        return;
+    }
+
+    // Skip non-fluid cells
+    if (flag != FLAG_FLUID) return;
+
+    int idx = flat(pos);
+
+    // Compute macroscopic quantities
+    float rho = 0.0;
+    vec3  u   = vec3(0.0);
+    for (int i = 0; i < 19; i++) {
+        float fi_val = f_out[idx * 19 + i];
+        rho += fi_val;
+        u   += fi_val * vec3(E[i]);
+    }
+    // Guard against degenerate state
+    rho = max(rho, 0.001);
+    u  /= rho;
+    // Clamp lattice Mach to < 0.3 for numerical stability
+    float uMag = length(u);
+    if (uMag > 0.3) u *= 0.3 / uMag;
+
+    // Store macroscopic
+    macro_vel_rho[idx] = vec4(u, rho);
+
+    // BGK in-place collision
+    float omega = params.y;
+    for (int i = 0; i < 19; i++) {
+        float fi_eq  = feq(i, rho, u);
+        float fi_old = f_out[idx * 19 + i];
+        f_out[idx * 19 + i] = fi_old - omega * (fi_old - fi_eq);
+    }
+}
